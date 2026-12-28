@@ -8,7 +8,7 @@
     node.textContent=text;node.className=cls;return node;
   };
   let catalog, cart, fixture, generation=0;
-  function records(text) {
+  function records(text,maxCells=Infinity) {
     const rows=[];
     let row=[], cell='', quoted=false, closed=false;
     const invalid = () => {throw Error('Check CSV quoting and columns at record '+(rows.length+1)+'.')};
@@ -20,7 +20,7 @@
         else {quoted=false;closed=true}
       } else if(c===','||c==='\n'||c==='\r'){
         row.push(cell.trim());cell='';closed=false;
-        if(row.length>5)invalid();
+        if(row.length>maxCells)invalid();
         if(c!==','){
           if(c==='\r'&&text[i+1]==='\n')i++;
           if(row.length>1||row[0])rows.push(row);
@@ -35,14 +35,33 @@
     return rows;
   }
   function parse(text){
-    const rows=records(text);
-    const header=rows.shift();
-    const rupees=header?.[3]==='price_inr';
-    if(header?.length!==5||header.join(',')!=='sku,name,category,'+(rupees?'price_inr':'price_paise')+',stock'||!rows.length)
-      throw Error('Use the sample header and at least one product.');
+    const [header,...rows]=records(text);
+    if(!header)throw Error('CSV is empty.');
+    const columns=new Map();
+    header.forEach((cell,index)=>{
+      const name=cell.toLowerCase();
+      if(!name)return;
+      if(columns.has(name))throw Error('CSV contains duplicate column names.');
+      columns.set(name,index);
+    });
+    const rupees=columns.has('price_inr');
+    if(rupees&&columns.has('price_paise'))
+      throw Error('CSV cannot include both price_paise and price_inr. Choose one.');
+    for(const name of ['category','name','sku','stock']){
+      if(!columns.has(name))throw Error('CSV is missing column: '+name+'.');
+    }
+    if(!rupees&&!columns.has('price_paise'))
+      throw Error('CSV is missing column: price_paise (or price_inr).');
+    if(!rows.length)throw Error('Use at least one product.');
+    const priceColumn=columns.get(rupees?'price_inr':'price_paise');
     const data=new Map();
-    rows.forEach(([id,name,category,amount,stock],i)=>{
-      const sku=id.toUpperCase();
+    rows.forEach((row,i)=>{
+      if(row.length!==header.length)throw Error('Check the number of columns at record '+(i+2)+'.');
+      const sku=row[columns.get('sku')].toUpperCase();
+      const name=row[columns.get('name')];
+      const category=row[columns.get('category')];
+      const stock=row[columns.get('stock')];
+      let amount=row[priceColumn];
       if(rupees){
         if(!/^\d{1,10}(?:\.\d{1,2})?$/.test(amount))throw Error('Invalid INR amount at record '+(i+2)+'.');
         const [whole,fraction='']=amount.split('.');
@@ -148,7 +167,8 @@
     $('#reviewRows').replaceChildren();
   }
   function parseOrders(text){
-    const [header,...rows]=records(text);
+    // Orders flag 4–5 cells as invalid and reject wider records outright.
+    const [header,...rows]=records(text,5);
     if(header?.length!==3||header.join(',')!=='order_id,sku,qty'||!rows.length)
       throw Error('Use order_id,sku,qty and at least one order line.');
     if(catalog.size===0)throw Error('Open a catalog first.');

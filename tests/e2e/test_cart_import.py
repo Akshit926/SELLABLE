@@ -9,6 +9,48 @@ from mcp_server.http_server import landing
 pw = pytest.importorskip("playwright.sync_api")
 
 
+def test_catalog_csv_columns_and_limits():
+    with pw.sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel=os.getenv("PLAYWRIGHT_CHANNEL"))
+        page = browser.new_page()
+        page.route("**/*", lambda route: route.abort())
+        page.set_content(landing("localhost:8765", True))
+        page.locator('nav a[href="#cart"]').click()
+
+        def upload(body):
+            page.locator("#file").set_input_files({
+                "name": "shop.csv", "mimeType": "text/csv", "buffer": body.encode()
+            })
+
+        extra = "sku,name,category,price_inr,stock,brand\n"
+        for body in (
+            "name,sku,stock,category,price_inr\nAssam,TEA,3,drinks,110.50",
+            extra + 'TEA,Assam,drinks,110.50,3,"Tea, Inc."',
+            " Price_Paise ,Stock,,SKU,Name,Category,\n11050,3,,TEA,Assam,drinks,",
+        ):
+            page.locator("#resetCart").click()
+            upload(body)
+            pw.expect(page.locator("#source")).to_contain_text("Local CSV")
+            pw.expect(page.locator("#basket .identity > *")).to_have_text([
+                "Assam", "TEA / drinks", "₹110.5 · 3 in stock"
+            ])
+
+        for body, message in (
+            ("sku,name,stock,price_inr\nA,Tea,3,10", "missing column: category"),
+            ("sku,name,category,stock\nA,Tea,drinks,3", "price_paise (or price_inr)"),
+            ("sku,name,category,stock,price_inr,Price_Paise\nA,Tea,drinks,3,10,1000", "both price"),
+            ("sku,name,category,stock,price_inr,SKU\nA,Tea,drinks,3,10,B", "duplicate column"),
+            (extra + "A,Tea,drinks,10,3", "record 2"),
+            (extra + "A,Tea,drinks,10,3,X\nB,Tea,drinks,10,3,X,Y", "record 3"),
+            (extra + "A,Tea,drinks,10,3,X\n" * 5001, "5,000 rows"),
+            ("x" * 1_000_001, "1 MB"),
+        ):
+            upload(body)
+            pw.expect(page.locator("#csvError")).to_contain_text(message)
+            pw.expect(page.locator("#basket")).to_contain_text("TEA / drinks")
+        browser.close()
+
+
 def test_local_agent_file_requires_explicit_check():
     with pw.sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel=os.getenv("PLAYWRIGHT_CHANNEL"))
@@ -91,5 +133,11 @@ def test_order_review_private_edits_stock_and_exports(tmp_path):
         saved.value.save_as(tmp_path / "report.csv")
         report = (tmp_path / "report.csv").read_text(encoding="utf-8")
         assert "A,22100,R1_BUDGET" in report and "D,,INVALID" in report
+        put("#ordersFile", "sku,order_id,qty\nTEA,A,1")
+        pw.expect(page.locator("#orderError")).to_contain_text("Use order_id,sku,qty")
+        put("#ordersFile", "order_id,sku,qty\nA,TEA,1,x,y")
+        pw.expect(count).to_contain_text("1 invalid")
+        put("#ordersFile", "order_id,sku,qty\nA,TEA,1,x,y,z")
+        pw.expect(page.locator("#orderError")).to_contain_text("record 2")
         assert not [url for url in requests if url.startswith(("http:", "https:"))]
         browser.close()
