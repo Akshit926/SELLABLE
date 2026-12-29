@@ -8,20 +8,17 @@ checkout is created and no buyer details are sent.
 """
 from __future__ import annotations
 
-import base64
 import ipaddress
 import json
 import math
 import re
 import socket
-import ssl
 import time
 from contextlib import closing
 from contextvars import ContextVar
 from decimal import Decimal, InvalidOperation
 from html import unescape
 from html.parser import HTMLParser
-from http.client import HTTPException, HTTPSConnection
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -407,43 +404,10 @@ def _checkout_host(url: str) -> str:
     return host
 
 
-def _checkout_connection(host: str, ip: str, timeout: float) -> HTTPSConnection:
-    # Pin the validated address, keeping the original name for TLS verification and Host.
-    tls = ssl.create_default_context()
-    connection = HTTPSConnection(host, timeout=timeout, context=tls)
-    with socket.create_connection((ip, 443), timeout=timeout) as sock:
-        connection.sock = tls.wrap_socket(sock, server_hostname=host)
-    return connection
-
-
-def _checkout_get(request: dict, deadline: float) -> dict:
-    """Return one response, including any redirect, without following Location."""
-    url = request["url"]
-    host = _checkout_host(url)
-    ip = _require_public(f"https://{host}")
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError
-    parts = urlsplit(url)
-    target = (parts.path or "/") + ("?" + parts.query if parts.query else "")
-    headers = {k: v for k, v in request["headers"].items()
-               if k.lower() in {"accept", "accept-language", "cookie", "origin", "user-agent"}}
-    with closing(_checkout_connection(host, ip, remaining)) as connection:
-        connection.request("GET", target, headers=headers)
-        with connection.getresponse() as response:
-            body = response.read(MAX_BYTES + 1)
-            if len(body) > MAX_BYTES:
-                raise ValueError("checkout response too large")
-            return {
-                "responseCode": response.status,
-                "responseHeaders": [{"name": k, "value": v} for k, v in response.getheaders()
-                                    if k.lower() not in {"connection", "transfer-encoding", "content-length"}],
-                "body": base64.b64encode(body).decode("ascii"),
-            }
-
-
 def _verify_checkout(url: str, product: str) -> tuple[str, str]:
     try:
+        from playwright.sync_api import Error as PlaywrightError
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
         from playwright.sync_api import sync_playwright
     except ImportError:
         return "skip", "Playwright is not installed. Install it and Chromium to verify checkout."
@@ -452,46 +416,66 @@ def _verify_checkout(url: str, product: str) -> tuple[str, str]:
     try:
         _checkout_host(url)
         with sync_playwright() as playwright, closing(playwright.chromium.launch()) as browser:
-            # Playwright routes miss redirects. Keep Chromium offline and fulfill each
-            # paused request separately, so even a redirect or script cannot bypass the guard.
-            with closing(browser.new_context(offline=True, service_workers="block")) as context:
+            with closing(browser.new_context(service_workers="block")) as context:
                 page = context.new_page()
+
+                # Popups and WebSockets are outside this page's Fetch session.
+                def restrict_to_page(route):
+                    try:
+                        frame = route.request.frame
+                    except PlaywrightError:
+                        frame = None
+                    if frame == page.main_frame:
+                        route.continue_()
+                    else:
+                        route.abort()
+
+                context.route("**/*", restrict_to_page)
+                context.route_web_socket("**/*", lambda ws: ws.close())
                 session = context.new_cdp_session(page)
-                deadline = time.monotonic() + 20
+                main_frame = session.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
 
                 def guard_request(event):
                     nonlocal blocked
                     request = event["request"]
                     request_id = event["requestId"]
-                    if request["method"] == "GET" and event["resourceType"] in {
-                        "Document", "Stylesheet", "Script", "XHR", "Fetch",
-                    }:
+                    kind = event["resourceType"]
+                    allowed = kind in {"Stylesheet", "Script", "XHR", "Fetch"} or (
+                        kind == "Document" and event.get("frameId") == main_frame
+                    )
+                    if allowed and request["method"] == "GET":
                         try:
-                            result = _checkout_get(request, deadline)
-                        except CannotCheck:
+                            host = _checkout_host(request["url"])
+                            _require_public(f"https://{host}")
+                        except (CannotCheck, ValueError):
                             blocked = True
-                        except (OSError, HTTPException, ValueError):
-                            pass
                         else:
-                            session.send("Fetch.fulfillRequest", {"requestId": request_id, **result})
+                            # HTTPS only. Chromium verifies the certificate against the hostname.
+                            # It resolves the name itself, replacing our previous explicit IP pinning.
+                            session.send("Fetch.continueRequest", {"requestId": request_id})
                             return
                     session.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"})
 
+                # Unlike Playwright routes, Fetch pauses each redirect hop before it is sent.
                 session.on("Fetch.requestPaused", guard_request)
                 session.send("Fetch.enable")
                 response = page.goto(url, wait_until="domcontentloaded", timeout=20_000)
                 if response is None or not 200 <= response.status < 300:
                     return "skip", "checkout did not load successfully in the browser"
-                title = page.title()
-                text = page.locator("body").inner_text(timeout=5_000)
                 shopify_row = 'section[aria-label="Shopping cart"] [role="row"]'
-                shopify_cart = page.locator(shopify_row + ":visible").count() > 0
-                item_rows = page.locator(
+                items = page.locator(
                     "[data-cart-item], [data-line-item], [data-testid*='cart-item'], "
                     "[data-testid*='line-item'], .cart-item, .cart__item, .line-item, .line_item, "
                     f"{shopify_row}"
-                ).all()
-                cart_items = [item.inner_text(timeout=2_000) for item in item_rows if item.is_visible()]
+                )
+                try:
+                    items.filter(visible=True).first.wait_for(state="visible", timeout=5_000)
+                except PlaywrightTimeoutError:
+                    pass  # Empty carts and bot challenges may never render a row.
+                title = page.title()
+                text = page.locator("body").inner_text(timeout=5_000)
+                shopify_cart = page.locator(shopify_row + ":visible").count() > 0
+                cart_items = [item.inner_text(timeout=2_000) for item in items.all() if item.is_visible()]
     except CannotCheck:
         blocked = True
     except Exception:
@@ -504,7 +488,7 @@ def _verify_checkout(url: str, product: str) -> tuple[str, str]:
     if any(signal in content for signal in (
         "verify you are human", "checking your browser", "just a moment", "captcha",
         "not a robot", "unusual traffic", "automated request", "access denied",
-        "security check", "security verification", "cloudflare",
+        "security check", "security verification", "verifying your connection", "cloudflare",
     )):
         return "skip", "a bot or security challenge appeared on the checkout page"
     visible = " ".join(text.casefold().split())
@@ -561,7 +545,7 @@ def _reason(cart: dict) -> str:
     return f"The store said: {said}" if said else "The store gave no reason"
 
 
-def _require_public(url: str) -> str:
+def _require_public(url: str) -> None:
     """Reject the entire DNS answer if any address is unsuitable for public HTTPS."""
     host = urlsplit(url).netloc
     try:
@@ -575,7 +559,6 @@ def _require_public(url: str) -> str:
         for ip in found
     ):
         raise CannotCheck(f"{_text(host)} is not a public store address")
-    return str(min(found, key=lambda ip: ip.version))
 
 
 def check_public(payload) -> dict:

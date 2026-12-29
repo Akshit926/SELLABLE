@@ -159,6 +159,7 @@ def test_healthy_store_passes_and_checkout_is_never_touched(shop, transports):
     ("Checkout\nOrder summary", "Checkout", 200, [], "skip"),
     ("Checkout\nOrder summary\nProduct 0\nRecommended products", "Checkout", 200, [], "skip"),
     ("Verify you are human", "Checkout", 200, [], "skip"),
+    ("Checkout\nVerifying your connection...", "Checkout", 200, ["Product 0"], "skip"),
     ("A long informational page with no product text", "Shop", 200, [], "skip"),
     ("Checkout\nProduct 0", "Checkout", 503, ["Product 0"], "skip"),
 ])
@@ -177,7 +178,7 @@ def test_browser_checkout_result_is_deterministic(
     assert "Checkout, shipping and tax were not tested" not in sc.report(result)
     page.goto.assert_called_once_with("https://shop.example/checkout/cart-a", wait_until="domcontentloaded", timeout=20_000)
     browser = chromium.launch.return_value
-    browser.new_context.assert_called_once_with(offline=True, service_workers="block")
+    browser.new_context.assert_called_once_with(service_workers="block")
     browser.new_context.return_value.close.assert_called_once()
     browser.close.assert_called_once()
     assert [args["id"] for tool, args in store.calls if tool == "cancel_cart"] == ["cart-a"]
@@ -237,9 +238,45 @@ def test_browser_rejects_unsafe_checkout_before_launch(shop, monkeypatch, url):
 def test_checkout_rejects_nonpublic_dns_before_connecting(monkeypatch, addresses):
     answers = [(None, None, None, "", (ip, 443)) for ip in addresses]
     monkeypatch.setattr(sc.socket, "getaddrinfo", lambda *a, **kw: answers)
-    monkeypatch.setattr(sc, "_checkout_connection", lambda *a: pytest.fail("connected to unsafe host"))
-    with pytest.raises(sc.CannotCheck):
-        sc._checkout_get({"url": "https://shop.example/cart", "headers": {}}, sc.time.monotonic() + 5)
+    chromium, page = _browser(monkeypatch, "Checkout", cart_items=["Red mug"])
+    session = chromium.launch.return_value.new_context.return_value.new_cdp_session.return_value
+
+    def navigate(url, **kwargs):
+        name, guard = session.on.call_args.args
+        assert name == "Fetch.requestPaused"
+        guard({"requestId": "unsafe", "resourceType": "Script", "frameId": "main",
+               "request": {"method": "GET", "url": url}})
+        return MagicMock(status=200)
+
+    page.goto.side_effect = navigate
+    status, detail = sc._verify_checkout("https://shop.example/cart", "Red mug")
+    assert status == "skip"
+    assert "unsafe destination" in detail
+    session.send.assert_called_with("Fetch.failRequest", {"requestId": "unsafe", "errorReason": "BlockedByClient"})
+
+
+def test_browser_rechecks_public_https_for_each_checkout_hop(monkeypatch):
+    chromium, page = _browser(monkeypatch, "Checkout", cart_items=["Red mug"])
+    session = chromium.launch.return_value.new_context.return_value.new_cdp_session.return_value
+    session.send.return_value = {"frameTree": {"frame": {"id": "main"}}}
+    checked = []
+    monkeypatch.setattr(sc, "_require_public", checked.append)
+
+    def navigate(url, **kwargs):
+        session.send.assert_called_with("Fetch.enable")
+        _, guard = session.on.call_args.args
+        guard({"requestId": "iframe", "resourceType": "Document", "frameId": "child",
+               "request": {"method": "GET", "url": url}})
+        session.send.assert_called_with("Fetch.failRequest", {"requestId": "iframe", "errorReason": "BlockedByClient"})
+        for request_id, target in [("first", url), ("second", "https://provider.example/checkout")]:
+            guard({"requestId": request_id, "resourceType": "Document", "frameId": "main",
+                   "request": {"method": "GET", "url": target}})
+            session.send.assert_called_with("Fetch.continueRequest", {"requestId": request_id})
+        return MagicMock(status=200)
+
+    page.goto.side_effect = navigate
+    assert sc._verify_checkout("https://shop.example/cart", "Red mug")[0] == "ok"
+    assert checked == ["https://shop.example", "https://provider.example"]
 
 
 def test_browser_library_unavailable_skips_checkout_and_cancels_cart(shop, monkeypatch, capsys):
