@@ -1,4 +1,4 @@
-"""Shop a live store the way an AI agent does, and stop before checkout.
+"""Check a store as an AI agent, optionally inspecting the cart's checkout link.
 
     sellable-mcp check www.allbirds.com --country US
 
@@ -8,16 +8,20 @@ checkout is created and no buyer details are sent.
 """
 from __future__ import annotations
 
+import base64
 import ipaddress
 import json
 import math
 import re
 import socket
+import ssl
 import time
+from contextlib import closing
 from contextvars import ContextVar
 from decimal import Decimal, InvalidOperation
 from html import unescape
 from html.parser import HTMLParser
+from http.client import HTTPException, HTTPSConnection
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -396,18 +400,160 @@ def _call(service: dict, tool: str, **arguments) -> dict:
     return body["result"]["structuredContent"]
 
 
-def _add_to_cart(service: dict, variant_id: str, context: dict) -> tuple[dict, dict | None]:
+def _checkout_host(url: str) -> str:
+    host = urlsplit(url).hostname
+    if not host or not HOST.fullmatch(host) or not _same_host_https_url(url, host):
+        raise CannotCheck("destination is not a public HTTPS address")
+    return host
+
+
+def _checkout_connection(host: str, ip: str, timeout: float) -> HTTPSConnection:
+    # Pin the validated address, keeping the original name for TLS verification and Host.
+    tls = ssl.create_default_context()
+    connection = HTTPSConnection(host, timeout=timeout, context=tls)
+    with socket.create_connection((ip, 443), timeout=timeout) as sock:
+        connection.sock = tls.wrap_socket(sock, server_hostname=host)
+    return connection
+
+
+def _checkout_get(request: dict, deadline: float) -> dict:
+    """Return one response, including any redirect, without following Location."""
+    url = request["url"]
+    host = _checkout_host(url)
+    ip = _require_public(f"https://{host}")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    parts = urlsplit(url)
+    target = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+    headers = {k: v for k, v in request["headers"].items()
+               if k.lower() in {"accept", "accept-language", "cookie", "origin", "user-agent"}}
+    with closing(_checkout_connection(host, ip, remaining)) as connection:
+        connection.request("GET", target, headers=headers)
+        with connection.getresponse() as response:
+            body = response.read(MAX_BYTES + 1)
+            if len(body) > MAX_BYTES:
+                raise ValueError("checkout response too large")
+            return {
+                "responseCode": response.status,
+                "responseHeaders": [{"name": k, "value": v} for k, v in response.getheaders()
+                                    if k.lower() not in {"connection", "transfer-encoding", "content-length"}],
+                "body": base64.b64encode(body).decode("ascii"),
+            }
+
+
+def _verify_checkout(url: str, product: str) -> tuple[str, str]:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return "skip", "Playwright is not installed. Install it and Chromium to verify checkout."
+
+    blocked = False
+    try:
+        _checkout_host(url)
+        with sync_playwright() as playwright, closing(playwright.chromium.launch()) as browser:
+            # Playwright routes miss redirects. Keep Chromium offline and fulfill each
+            # paused request separately, so even a redirect or script cannot bypass the guard.
+            with closing(browser.new_context(offline=True, service_workers="block")) as context:
+                page = context.new_page()
+                session = context.new_cdp_session(page)
+                deadline = time.monotonic() + 20
+
+                def guard_request(event):
+                    nonlocal blocked
+                    request = event["request"]
+                    request_id = event["requestId"]
+                    if request["method"] == "GET" and event["resourceType"] in {
+                        "Document", "Stylesheet", "Script", "XHR", "Fetch",
+                    }:
+                        try:
+                            result = _checkout_get(request, deadline)
+                        except CannotCheck:
+                            blocked = True
+                        except (OSError, HTTPException, ValueError):
+                            pass
+                        else:
+                            session.send("Fetch.fulfillRequest", {"requestId": request_id, **result})
+                            return
+                    session.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"})
+
+                session.on("Fetch.requestPaused", guard_request)
+                session.send("Fetch.enable")
+                response = page.goto(url, wait_until="domcontentloaded", timeout=20_000)
+                if response is None or not 200 <= response.status < 300:
+                    return "skip", "checkout did not load successfully in the browser"
+                title = page.title()
+                text = page.locator("body").inner_text(timeout=5_000)
+                shopify_row = 'section[aria-label="Shopping cart"] [role="row"]'
+                shopify_cart = page.locator(shopify_row + ":visible").count() > 0
+                item_rows = page.locator(
+                    "[data-cart-item], [data-line-item], [data-testid*='cart-item'], "
+                    "[data-testid*='line-item'], .cart-item, .cart__item, .line-item, .line_item, "
+                    f"{shopify_row}"
+                ).all()
+                cart_items = [item.inner_text(timeout=2_000) for item in item_rows if item.is_visible()]
+    except CannotCheck:
+        blocked = True
+    except Exception:
+        if not blocked:
+            return "skip", "browser verification could not read checkout"
+    if blocked:
+        return "skip", "browser navigation to an unsafe destination was blocked"
+
+    content = " ".join(f"{title} {text}".casefold().split())
+    if any(signal in content for signal in (
+        "verify you are human", "checking your browser", "just a moment", "captcha",
+        "not a robot", "unusual traffic", "automated request", "access denied",
+        "security check", "security verification", "cloudflare",
+    )):
+        return "skip", "a bot or security challenge appeared on the checkout page"
+    visible = " ".join(text.casefold().split())
+    expected = " ".join(_text(product).casefold().split())
+    if not text.strip():
+        return "skip", "checkout loaded, but the page content could not be read with certainty"
+    if not shopify_cart and not any(signal in visible for signal in (
+        "checkout", "your cart", "shopping cart", "order summary", "your basket", "your bag",
+    )):
+        return "skip", "the page loaded, but it could not be identified as a checkout page"
+    readable_items = [" ".join(item.casefold().split()) for item in cart_items if item.strip()]
+    if not expected:
+        return "skip", "the expected product has no readable title to verify"
+    empty_cart = any(signal in visible for signal in (
+        "your cart is empty", "cart is empty", "your basket is empty", "basket is empty",
+        "your bag is empty", "bag is empty", "no items in your cart", "no items in cart",
+    ))
+    if empty_cart and readable_items:
+        return "skip", "checkout showed conflicting cart contents"
+    if any(expected in item for item in readable_items):
+        return "ok", f"{product} is present in the checkout cart"
+    if empty_cart:
+        return "fail", f"{product} is missing from the empty checkout cart"
+    if readable_items:
+        return "fail", f"{product} is missing from the readable checkout cart contents"
+    return "skip", "checkout loaded, but its cart contents were not readable with certainty"
+
+
+def _add_to_cart(
+    service: dict, variant_id: str, context: dict, browser: bool = False, product: str = ""
+) -> tuple[dict, dict | None, tuple[str, str] | None]:
     """The cart, and the line for this variant if the store accepted it."""
     cart = _call(service, "create_cart", cart={
         "line_items": [{"quantity": 1, "item": {"id": variant_id}}], "context": context})
     cart = cart.get("cart", cart)  # Salla wraps the cart once more than the spec does
-    if cart.get("id"):
-        try:
-            _call(service, "cancel_cart", id=cart["id"])
-        except (CannotCheck, KeyError, TypeError):
-            pass  # an empty session cart expires by itself
-    line = next((x for x in cart.get("line_items") or [] if x["item"]["id"] == variant_id), None)
-    return cart, line
+    checkout = None
+    try:
+        line = next((x for x in cart.get("line_items") or [] if x["item"]["id"] == variant_id), None)
+        if browser and line is not None:
+            url = cart.get("continue_url")
+            checkout = (_verify_checkout(url, product) if isinstance(url, str) and url else
+                        ("skip", "the cart did not include a continue_url"))
+    finally:
+        if cart.get("id"):
+            try:
+                _call(service, "cancel_cart", id=cart["id"])
+            except (CannotCheck, KeyError, TypeError):
+                pass  # an empty session cart expires by itself
+    return cart, line, checkout
 
 
 def _reason(cart: dict) -> str:
@@ -415,20 +561,21 @@ def _reason(cart: dict) -> str:
     return f"The store said: {said}" if said else "The store gave no reason"
 
 
-def _require_public(url: str) -> None:
-    """Refuse hosts that are not plain public names, so the website cannot be aimed at a private network.
-
-    The name could resolve differently a moment later. That still cannot reach a private service,
-    because the request goes out only after its certificate matches the name.
-    """
+def _require_public(url: str) -> str:
+    """Reject the entire DNS answer if any address is unsuitable for public HTTPS."""
     host = urlsplit(url).netloc
     try:
-        found = {info[4][0] for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
-        public = bool(HOST.fullmatch(host)) and all(ipaddress.ip_address(a).is_global for a in found)
+        found = [ipaddress.ip_address(info[4][0])
+                 for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)]
     except (OSError, ValueError) as exc:
         raise CannotCheck(f"{_text(host)} was not found") from exc
-    if not public:
+    if not HOST.fullmatch(host) or not found or any(
+        not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local
+        or (ip.version == 6 and (ip.is_site_local or ip.sixtofour or ip.teredo))
+        for ip in found
+    ):
         raise CannotCheck(f"{_text(host)} is not a public store address")
+    return str(min(found, key=lambda ip: ip.version))
 
 
 def check_public(payload) -> dict:
@@ -472,7 +619,9 @@ def _host(store: str) -> str:
     return host
 
 
-def check(store: str, country: str = "US", query: str = "", public: bool = False) -> dict:
+def check(
+    store: str, country: str = "US", query: str = "", public: bool = False, browser: bool = False
+) -> dict:
     """Walk one store. Raises CannotCheck when there is nothing to judge."""
     if not re.fullmatch(r"[A-Z]{2}", country):
         raise CannotCheck("country must be a two-letter code such as US")
@@ -483,14 +632,14 @@ def check(store: str, country: str = "US", query: str = "", public: bool = False
     host = _host(store)
     token = _wait_on_429.set(not public)
     try:
-        return _walk(host, country, query, public)
+        return _walk(host, country, query, public, browser)
     except (KeyError, TypeError, AttributeError, IndexError, StopIteration, OverflowError) as exc:
         raise CannotCheck(f"{host} sent a response that does not match UCP ({type(exc).__name__}: {_text(exc)})") from exc
     finally:
         _wait_on_429.reset(token)
 
 
-def _walk(host: str, country: str, query: str, public: bool) -> dict:
+def _walk(host: str, country: str, query: str, public: bool, browser: bool = False) -> dict:
     checks: list[dict] = []
 
     def note(name, status, detail):
@@ -548,13 +697,17 @@ def _walk(host: str, country: str, query: str, public: bool) -> dict:
         amount, currency = variant["price"]["amount"], variant["price"]["currency"]
         quoted = f"{_text(product['title'])}: search says in stock at {_money(amount, currency)}"
         try:
-            cart, line = _add_to_cart(service, variant["id"], context)
+            cart, line, checkout = _add_to_cart(
+                service, variant["id"], context, browser, _text(product["title"]))
         except Broken as exc:
             note("cart", "fail", f"{quoted}, the cart does not work: {exc}")
             return done()
         if line is None:
             note("cart", "fail", f"{quoted}, the cart refused it. {_reason(cart)}")
             continue
+        if checkout is not None:
+            note("checkout", checkout[0], checkout[1])
+            browser = False  # Keep sampling prices, but inspect only the first accepted cart.
         paid = {t["type"]: t["amount"] for t in line["totals"]}
         subtotal = paid["subtotal"]
         tax = sum(t["amount"] for t in cart.get("totals") or [] if t["type"] == "tax")
@@ -576,7 +729,7 @@ def _walk(host: str, country: str, query: str, public: bool) -> dict:
         product, variant = sold_out
         name = f"{_text(product['title'])} ({_text(variant['title'])})"
         try:
-            _, line = _add_to_cart(service, variant["id"], context)
+            _, line, _ = _add_to_cart(service, variant["id"], context)
         except Broken as exc:
             note("sold-out", "fail", f"{name}: search says sold out, the cart does not work: {exc}")
             return done()
@@ -590,6 +743,10 @@ def _walk(host: str, country: str, query: str, public: bool) -> dict:
 
 def _summary(result: dict) -> str:
     failed = sum(c["status"] == "fail" for c in result["checks"])
+    if any(c["name"] == "checkout" for c in result["checks"]):
+        if failed:
+            return f"{failed} problem{'s' * (failed != 1)} found. No order was placed."
+        return "No problems found in completed checks. Shipping and payment were not tested."
     return (f"{failed} problem{'s' * (failed != 1)} an agent would hit before checkout." if failed
             else "No problems found up to the cart. Checkout, shipping and tax were not tested.")
 

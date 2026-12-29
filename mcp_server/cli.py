@@ -205,6 +205,8 @@ def _run(argv: list[str]) -> int:
     ck.add_argument("store", help="store address, for example www.allbirds.com")
     ck.add_argument("--country", type=_country_code, default="US", help="where the buyer is (two-letter code, default US)")
     ck.add_argument("--query", default="", help="search words (default: whatever the store lists first)")
+    ck.add_argument("--browser", action="store_true",
+                    help="optionally verify the cart's checkout page with Playwright")
     output = ck.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="print the result as JSON")
     output.add_argument("--markdown", action="store_true", help="print the result as a Markdown table")
@@ -259,7 +261,7 @@ def _run(argv: list[str]) -> int:
     if a.cmd == "check":
         from mcp_server.check import CannotCheck, check, report, report_markdown
         try:
-            result = check(a.store, a.country, a.query)
+            result = check(a.store, a.country, a.query, browser=a.browser)
         except CannotCheck as exc:
             print(f"Could not check: {exc}", file=sys.stderr)
             return 2
