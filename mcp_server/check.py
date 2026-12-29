@@ -435,6 +435,12 @@ def _verify_checkout(url: str, product: str) -> tuple[str, str]:
                 session = context.new_cdp_session(page)
                 main_frame = session.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
 
+                def answer(method, params):
+                    try:
+                        session.send(method, params)
+                    except PlaywrightError:
+                        pass  # The page is closing. A request without an answer is never sent.
+
                 def guard_request(event):
                     nonlocal blocked
                     request = event["request"]
@@ -452,9 +458,9 @@ def _verify_checkout(url: str, product: str) -> tuple[str, str]:
                         else:
                             # HTTPS only. Chromium verifies the certificate against the hostname.
                             # It resolves the name itself, replacing our previous explicit IP pinning.
-                            session.send("Fetch.continueRequest", {"requestId": request_id})
+                            answer("Fetch.continueRequest", {"requestId": request_id})
                             return
-                    session.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"})
+                    answer("Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"})
 
                 # Unlike Playwright routes, Fetch pauses each redirect hop before it is sent.
                 session.on("Fetch.requestPaused", guard_request)
